@@ -7,7 +7,10 @@ import {
   AccountSave,
   BalanceSummary,
   Due,
+  DueKind,
+  DueMoveSave,
   DueSave,
+  dueMoveType,
   Category,
   CategorySave,
   CategoryType,
@@ -225,24 +228,94 @@ export class ApiService {
   }
 
   // ---------- Dues (Receivable / Payable) ----------
+  /** Dues with what is left on each: open ones first, biggest first. */
   dues(): Observable<Due[]> {
     return from(
-      unwrap(db().from('dues').select('*').order('is_settled').order('amount', { ascending: false })).then((rows) =>
-        (rows as Record<string, unknown>[]).map(toDue),
-      ),
+      (async () => {
+        const { data, error } = await db()
+          .from('due_balances')
+          .select('*')
+          .order('is_settled')
+          .order('outstanding', { ascending: false });
+        // Before 005_due_payments.sql the view does not exist: fall back to the plain table.
+        const rows = error
+          ? await unwrap(db().from('dues').select('*').order('is_settled').order('amount', { ascending: false }))
+          : data;
+        return (rows as Record<string, unknown>[]).map(toDue);
+      })(),
     );
   }
 
-  createDue(body: DueSave): Observable<void> {
-    return from(unwrap(db().from('dues').insert(dueRow(body))).then(() => undefined));
+  /**
+   * Dues with something left, for the entry form. Fails before 005_due_payments.sql
+   * (no due_balances view), so the form can hide the option.
+   */
+  openDues(): Observable<Due[]> {
+    return from(
+      unwrap(
+        db().from('due_balances').select('*').eq('is_settled', false).gt('outstanding', 0).order('person'),
+      ).then((rows) => (rows as Record<string, unknown>[]).map(toDue)),
+    );
+  }
+
+  /** Money moved through accounts on one due, newest first. */
+  dueEntries(dueId: number): Observable<Transaction[]> {
+    return from(
+      unwrap(
+        db()
+          .from('transaction_details')
+          .select('*')
+          .eq('due_id', dueId)
+          .order('date', { ascending: false })
+          .order('id', { ascending: false }),
+      ).then((rows) => (rows as Record<string, unknown>[]).map(toTransaction)),
+    );
+  }
+
+  /**
+   * Adds a due. With `first`, the starting amount moved through an account (e.g. lent from cash):
+   * the due starts at 0 and that money is booked as its first entry, so the account balance follows.
+   */
+  createDue(body: DueSave, first?: Omit<DueMoveSave, 'dueId' | 'added'>): Observable<void> {
+    return from(
+      (async () => {
+        const row = first ? { ...dueRow(body), amount: 0 } : dueRow(body);
+        const created = (await unwrap(db().from('dues').insert(row).select('id'))) as { id: number }[];
+        if (!first) return;
+        const dueId = created[0].id;
+        try {
+          await unwrap(db().from('transactions').insert(dueMoveRow(body.kind, { ...first, dueId, added: true })));
+        } catch (e) {
+          await db().from('dues').delete().eq('id', dueId); // nothing half-saved
+          throw e;
+        }
+      })(),
+    );
   }
 
   updateDue(id: number, body: DueSave): Observable<void> {
     return from(changedOne(db().from('dues').update(dueRow(body)).eq('id', id).select('id')));
   }
 
+  /** A due with money entries cannot be deleted (delete the entries first, or mark it settled). */
   deleteDue(id: number): Observable<void> {
-    return from(changedOne(db().from('dues').delete().eq('id', id).select('id')));
+    return from(
+      (async () => {
+        const { data, error } = await db().from('dues').delete().eq('id', id).select('id');
+        if ((error as { code?: string } | null)?.code === '23503') throw new AppError('DUE_IN_USE');
+        if (error) throw error;
+        if (!data?.length) throw new AppError('FORBIDDEN');
+      })(),
+    );
+  }
+
+  updateDueMove(id: number, kind: DueKind, body: DueMoveSave): Observable<void> {
+    return from(changedOne(db().from('transactions').update(dueMoveRow(kind, body)).eq('id', id).select('id')));
+  }
+
+  /** Money collected / repaid (or lent / borrowed more) on a due, through an account. */
+  addDueMove(kind: DueKind, body: DueMoveSave): Observable<void> {
+    return from(unwrap(db().from('transactions').insert(dueMoveRow(kind, body))).then(() => undefined));
   }
 
   /** Account total, open receivables/payables and the "actual" balance (balance + receivable − payable). */
@@ -337,7 +410,7 @@ export class ApiService {
 
   /**
    * Total of all accounts at the start of `date` (before that day's entries):
-   * today's total minus everything (income − expense) dated on or after it.
+   * today's total minus everything (income − expense, due money in − out) dated on or after it.
    */
   openingBalance(date: string): Observable<number> {
     return from(
@@ -347,8 +420,10 @@ export class ApiService {
           unwrap(db().rpc('transaction_summary', { p_from: date, p_to: '9999-12-31' })),
         ]);
         const now = (accounts as { balance: number }[]).reduce((sum, a) => sum + Number(a.balance ?? 0), 0);
-        const s = (summary as { income: number; expense: number }[])[0];
-        return now - (Number(s?.income ?? 0) - Number(s?.expense ?? 0));
+        const s = (summary as { income: number; expense: number; due_in?: number; due_out?: number }[])[0];
+        const later =
+          Number(s?.income ?? 0) - Number(s?.expense ?? 0) + Number(s?.due_in ?? 0) - Number(s?.due_out ?? 0);
+        return now - later;
       })(),
     );
   }
@@ -412,6 +487,17 @@ function dueRow(b: DueSave) {
   };
 }
 
+function dueMoveRow(kind: DueKind, b: DueMoveSave) {
+  return {
+    type: dueMoveType(kind, b.added),
+    amount: Math.round((Number(b.amount) || 0) * 100) / 100,
+    date: b.date,
+    account_id: b.accountId,
+    due_id: b.dueId,
+    note: b.note?.trim() || null,
+  };
+}
+
 function projectRow(b: ProjectSave) {
   const budget = b.budget == null || (b.budget as unknown) === '' ? null : Number(b.budget);
   return {
@@ -422,7 +508,18 @@ function projectRow(b: ProjectSave) {
   };
 }
 
-function transactionRow(b: TransactionSave) {
+function transactionRow(b: TransactionSave): Record<string, unknown> {
+  if (b.type === 'DueIn' || b.type === 'DueOut') {
+    return {
+      type: b.type,
+      amount: Math.round(b.amount * 100) / 100,
+      date: b.date,
+      account_id: b.accountId,
+      due_id: b.dueId,
+      member_id: b.memberId,
+      note: b.note?.trim() || null,
+    };
+  }
   const transfer = b.type === 'Transfer';
   const qty = Number(b.quantity) || 0;
   const project = transfer ? null : (b.projectId ?? null);

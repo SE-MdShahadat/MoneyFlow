@@ -50,6 +50,12 @@ export function toDue(d: Row): Due {
     note: d['note'] ?? null,
     isSettled: !!d['is_settled'],
     createdById: d['created_by'],
+    // From the due_balances view; the plain dues table (before 005_due_payments.sql) has none of these.
+    added: Number(d['added'] ?? 0),
+    paid: Number(d['paid'] ?? 0),
+    outstanding: Number(d['outstanding'] ?? d['amount'] ?? 0),
+    entries: Number(d['entries'] ?? 0),
+    lastDate: d['last_date'] ?? null,
   };
 }
 
@@ -78,6 +84,9 @@ export function toTransaction(d: Row): Transaction {
     projectName: d['project_name'] ?? null,
     quantity: d['quantity'] == null ? null : Number(d['quantity']),
     unit: d['unit'] ?? null,
+    dueId: d['due_id'] ?? null,
+    duePerson: d['due_person'] ?? null,
+    dueKind: d['due_kind'] ?? null,
   };
 }
 

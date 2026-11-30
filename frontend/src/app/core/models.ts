@@ -1,7 +1,8 @@
 export type UserRole = 'Admin' | 'Member';
 export type AccountType = 'Cash' | 'Bank' | 'MobileBanking' | 'Card' | 'Other';
 export type CategoryType = 'Income' | 'Expense';
-export type TransactionType = 'Income' | 'Expense' | 'Transfer';
+/** DueIn / DueOut: money in / out of an account on a receivable or payable (not income or expense). */
+export type TransactionType = 'Income' | 'Expense' | 'Transfer' | 'DueIn' | 'DueOut';
 
 export const ACCOUNT_TYPES: AccountType[] = ['Cash', 'Bank', 'MobileBanking', 'Card', 'Other'];
 
@@ -78,6 +79,10 @@ export interface Transaction {
   projectName: string | null;
   quantity: number | null;
   unit: string | null;
+  /** Set on DueIn / DueOut entries: the receivable or payable they belong to. */
+  dueId: number | null;
+  duePerson: string | null;
+  dueKind: DueKind | null;
 }
 
 export interface TransactionSave {
@@ -93,6 +98,8 @@ export interface TransactionSave {
   projectId?: number | null;
   quantity?: number | null;
   unit?: string | null;
+  /** DueIn / DueOut only: the receivable or payable this money belongs to. */
+  dueId?: number | null;
 }
 
 export interface TransactionQuery {
@@ -159,7 +166,11 @@ export interface Dashboard {
 
 export type DueKind = 'Receivable' | 'Payable';
 
-/** Money someone owes the family (Receivable) or the family owes someone (Payable). */
+/**
+ * Money someone owes the family (Receivable) or the family owes someone (Payable).
+ * `amount` is the starting amount; money moved through accounts since then is in
+ * `added` (lent / borrowed more) and `paid` (collected / repaid). `outstanding` is what is left.
+ */
 export interface Due {
   id: number;
   kind: DueKind;
@@ -168,9 +179,29 @@ export interface Due {
   note: string | null;
   isSettled: boolean;
   createdById: string;
+  added: number;
+  paid: number;
+  outstanding: number;
+  entries: number;
+  lastDate: string | null;
 }
 
-export type DueSave = Omit<Due, 'id' | 'createdById'>;
+export type DueSave = Pick<Due, 'kind' | 'person' | 'amount' | 'note' | 'isSettled'>;
+
+/** Money in or out of an account on a due. `added` = lent / borrowed more; otherwise collected / repaid. */
+export interface DueMoveSave {
+  dueId: number;
+  added: boolean;
+  amount: number;
+  date: string;
+  accountId: number;
+  note: string | null;
+}
+
+/** For a Receivable, money out (lending) adds to it; for a Payable, money in (borrowing) adds to it. */
+export function dueMoveType(kind: DueKind, added: boolean): 'DueIn' | 'DueOut' {
+  return (kind === 'Receivable') === added ? 'DueOut' : 'DueIn';
+}
 
 export interface BalanceSummary {
   balance: number;

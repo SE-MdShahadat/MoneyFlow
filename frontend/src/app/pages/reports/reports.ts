@@ -7,7 +7,7 @@ import { monthRange, todayIso } from '../../core/config';
 import { I18N_PIPES, I18nService } from '../../core/i18n/i18n.service';
 import { Account, Transaction, TransactionType, User } from '../../core/models';
 import { XlsxCell, XlsxStyle, downloadXlsx } from '../../core/xlsx';
-import { Icon } from '../../shared/ui';
+import { Icon, dueTxLabel } from '../../shared/ui';
 
 export type ReportKind = 'range' | 'daily' | 'monthly' | 'yearly';
 
@@ -52,6 +52,8 @@ interface Bucket {
   count: number;
   income: number;
   expense: number;
+  /** Receivable/payable money through accounts: in − out (not income or expense). */
+  dueNet: number;
 }
 
 @Component({
@@ -66,7 +68,7 @@ export class ReportsPage {
   protected readonly i18n = inject(I18nService);
 
   protected readonly kinds: ReportKind[] = ['range', 'daily', 'monthly', 'yearly'];
-  protected readonly types: (TransactionType | '')[] = ['', 'Income', 'Expense', 'Transfer'];
+  protected readonly types: (TransactionType | '')[] = ['', 'Income', 'Expense', 'Transfer', 'DueIn', 'DueOut'];
   private readonly thisYear = new Date().getFullYear();
 
   // Filters
@@ -191,16 +193,20 @@ export class ReportsPage {
     let income = 0;
     let expense = 0;
     let transfer = 0;
+    let dueNet = 0;
+    const hasDue = txs.some(isDueTx);
     const rows: Cell[][] = txs.map((tx, i) => {
       const isTransfer = tx.type === 'Transfer';
+      const due = isDueTx(tx) ? (tx.type === 'DueIn' ? tx.amount : -tx.amount) : null;
       if (tx.type === 'Income') income += tx.amount;
       if (tx.type === 'Expense') expense += tx.amount;
       if (isTransfer) transfer += tx.amount;
-      return [
+      if (due !== null) dueNet += due;
+      const row: Cell[] = [
         i + 1,
         this.i18n.date(tx.date),
-        t(`type.${tx.type}`),
-        isTransfer ? t('type.Transfer') : this.i18n.catName(tx),
+        due !== null ? dueTxLabel(this.i18n, tx) : t(`type.${tx.type}`),
+        isTransfer ? t('type.Transfer') : due !== null ? (tx.duePerson ?? '') : this.i18n.catName(tx),
         isTransfer ? `${tx.accountName} → ${tx.toAccountName ?? ''}` : tx.accountName,
         tx.memberName ?? '',
         tx.note ?? '',
@@ -208,22 +214,27 @@ export class ReportsPage {
         tx.type === 'Expense' ? tx.amount : null,
         isTransfer ? tx.amount : null,
       ];
+      if (hasDue) row.push(due);
+      return row;
     });
 
     const net = income - expense;
+    const dueLine = hasDue ? [{ label: t('rep.dues'), value: dueNet }] : [];
     const summary =
       opening === null
         ? [
             { label: t('rep.totalIncome'), value: income },
             { label: t('rep.totalExpense'), value: expense },
             { label: t('rep.net'), value: net },
+            ...dueLine,
           ]
         : [
             { label: t('rep.opening'), value: opening },
             { label: t('rep.totalIncome'), value: income },
             { label: t('rep.totalExpense'), value: expense },
             { label: t('rep.net'), value: net },
-            { label: t('rep.closing'), value: opening + net },
+            ...dueLine,
+            { label: t('rep.closing'), value: opening + net + dueNet },
           ];
 
     const filters: string[] = [];
@@ -247,10 +258,14 @@ export class ReportsPage {
         { label: t('type.Income'), kind: 'money', width: 14 },
         { label: t('type.Expense'), kind: 'money', width: 14 },
         { label: t('type.Transfer'), kind: 'money', width: 14 },
+        ...(hasDue ? [{ label: t('rep.dues'), kind: 'money' as const, width: 14 }] : []),
       ],
       rows,
-      total: [t('rep.total'), null, null, null, null, null, this.i18n.t('rep.entries', { n: txs.length }), income, expense, transfer],
-      note: opening === null ? t('rep.noteFiltered') : t('rep.noteTransfer'),
+      total: [
+        t('rep.total'), null, null, null, null, null, this.i18n.t('rep.entries', { n: txs.length }), income, expense, transfer,
+        ...(hasDue ? [dueNet] : []),
+      ],
+      note: [opening === null ? t('rep.noteFiltered') : t('rep.noteTransfer'), hasDue ? t('rep.noteDues') : ''].join(' ').trim(),
       generated: this.generatedLine(),
       fileName: this.fileName(p),
     };
@@ -265,13 +280,18 @@ export class ReportsPage {
     let count = 0;
     let income = 0;
     let expense = 0;
+    let dueNet = 0;
+    const hasDue = txs.some(isDueTx);
     const rows: Cell[][] = buckets.map((b) => {
       const net = b.income - b.expense;
-      balance += net;
+      balance += net + b.dueNet;
       count += b.count;
       income += b.income;
       expense += b.expense;
-      return [b.label, b.count, b.income, b.expense, net, balance];
+      dueNet += b.dueNet;
+      return hasDue
+        ? [b.label, b.count, b.income, b.expense, net, b.dueNet, balance]
+        : [b.label, b.count, b.income, b.expense, net, balance];
     });
     const net = income - expense;
 
@@ -292,7 +312,8 @@ export class ReportsPage {
         { label: t('rep.totalIncome'), value: income },
         { label: t('rep.totalExpense'), value: expense },
         { label: t('rep.net'), value: net },
-        { label: t('rep.closing'), value: opening + net },
+        ...(hasDue ? [{ label: t('rep.dues'), value: dueNet }] : []),
+        { label: t('rep.closing'), value: opening + net + dueNet },
       ],
       cols: [
         { label: t(periodCol), kind: 'text', width: 20 },
@@ -300,11 +321,16 @@ export class ReportsPage {
         { label: t('type.Income'), kind: 'money', width: 16 },
         { label: t('type.Expense'), kind: 'money', width: 16 },
         { label: t('rep.net'), kind: 'money', width: 16 },
+        ...(hasDue ? [{ label: t('rep.dues'), kind: 'money' as const, width: 16 }] : []),
         { label: t('rep.balance'), kind: 'money', width: 18 },
       ],
       rows,
-      total: [t('rep.total'), count, income, expense, net, opening + net],
-      note: p.kind === 'daily' ? `${t('rep.noteDaily')} ${t('rep.noteTransfer')}` : t('rep.noteTransfer'),
+      total: hasDue
+        ? [t('rep.total'), count, income, expense, net, dueNet, opening + net + dueNet]
+        : [t('rep.total'), count, income, expense, net, opening + net],
+      note: [p.kind === 'daily' ? t('rep.noteDaily') : '', t('rep.noteTransfer'), hasDue ? t('rep.noteDues') : '']
+        .filter(Boolean)
+        .join(' '),
       generated: this.generatedLine(),
       fileName: this.fileName(p),
     };
@@ -314,7 +340,7 @@ export class ReportsPage {
   private buckets(p: Params, txs: Transaction[]): Bucket[] {
     const map = new Map<string, Bucket>();
     const add = (key: string, label: string) => {
-      if (!map.has(key)) map.set(key, { key, label, count: 0, income: 0, expense: 0 });
+      if (!map.has(key)) map.set(key, { key, label, count: 0, income: 0, expense: 0, dueNet: 0 });
     };
     const today = todayIso();
 
@@ -345,6 +371,8 @@ export class ReportsPage {
       b.count++;
       if (tx.type === 'Income') b.income += tx.amount;
       if (tx.type === 'Expense') b.expense += tx.amount;
+      if (tx.type === 'DueIn') b.dueNet += tx.amount;
+      if (tx.type === 'DueOut') b.dueNet -= tx.amount;
     }
     return [...map.values()].sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
   }
@@ -451,4 +479,8 @@ export class ReportsPage {
 
 function round(n: number): number {
   return Math.round(n * 100) / 100;
+}
+
+function isDueTx(tx: Transaction): boolean {
+  return tx.type === 'DueIn' || tx.type === 'DueOut';
 }

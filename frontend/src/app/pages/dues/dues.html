@@ -24,16 +24,20 @@
   <div class="card">
     <div class="list">
       @for (d of list(); track d.id) {
-        <button type="button" class="list-row as-button" [class.inactive]="d.isSettled" (click)="open(d)" [disabled]="!canEdit(d)">
+        @let closed = d.isSettled || (d.entries > 0 && d.outstanding === 0);
+        <button type="button" class="list-row as-button" [class.inactive]="closed" (click)="view(d)">
           <span class="avatar">{{ d.person.charAt(0).toUpperCase() }}</span>
           <span class="grow">
             <span class="title block">{{ d.person }}</span>
             <span class="muted small">
-              {{ d.note ?? '' }}
-              @if (d.isSettled) { {{ d.note ? '·' : '' }} {{ 'due.settled' | t }} }
+              @if (d.entries > 0 && !closed) {
+                {{ 'due.leftOf' | t: { left: (d.outstanding | money), total: (d.amount + d.added | money) } }}
+              }
+              @if (closed) { {{ 'due.settled' | t }} }
+              @if (d.note) { · {{ d.note }} }
             </span>
           </span>
-          <strong [class.income]="d.kind === 'Receivable'" [class.expense]="d.kind === 'Payable'">{{ d.amount | money }}</strong>
+          <strong [class.income]="d.kind === 'Receivable'" [class.expense]="d.kind === 'Payable'">{{ d.outstanding | money }}</strong>
         </button>
       } @empty {
         @if (loaded()) {
@@ -46,13 +50,123 @@
   <p class="muted small">{{ 'due.hint' | t }}</p>
 </div>
 
+<!-- One due: what is left, money in / out through accounts -->
+<app-modal [open]="viewing() !== null" [title]="viewing()?.person ?? ''" (closed)="closeView()">
+  @if (viewing(); as d) {
+    <div class="due-figures">
+      <div>
+        <span class="muted small">{{ 'due.start' | t }}</span>
+        <strong>{{ d.amount | money }}</strong>
+      </div>
+      @if (d.added > 0) {
+        <div>
+          <span class="muted small">{{ 'due.added.' + d.kind | t }}</span>
+          <strong>{{ d.added | money }}</strong>
+        </div>
+      }
+      <div>
+        <span class="muted small">{{ 'due.paid.' + d.kind | t }}</span>
+        <strong>{{ d.paid | money }}</strong>
+      </div>
+      <div>
+        <span class="muted small">{{ 'due.left' | t }}</span>
+        <strong [class.income]="d.kind === 'Receivable'" [class.expense]="d.kind === 'Payable'">{{ d.outstanding | money }}</strong>
+      </div>
+    </div>
+    @if (d.isSettled) {
+      <p class="muted small">{{ 'due.settledLabel' | t }}</p>
+    }
+    @if (d.note) {
+      <p class="muted small">{{ d.note }}</p>
+    }
+
+    @if (!moving()) {
+      <div class="actions due-actions">
+        @if (canEdit(d)) {
+          <button type="button" class="btn btn-ghost" (click)="open(d)"><app-icon name="edit" [size]="14" /> {{ 'due.edit' | t }}</button>
+        }
+        <button type="button" class="btn btn-ghost" (click)="startMove(true)">{{ 'due.more.' + d.kind | t }}</button>
+        <button type="button" class="btn btn-primary" (click)="startMove(false)" [disabled]="d.outstanding <= 0">
+          {{ 'due.pay.' + d.kind | t }}
+        </button>
+      </div>
+    } @else {
+      <form class="due-move" (ngSubmit)="saveMove()">
+        <h3>{{ editingEntry() ? ('due.editEntry' | t) : ((move.added ? 'due.more.' : 'due.pay.') + d.kind | t) }}</h3>
+        <div class="field">
+          <label for="move-amount">{{ 'field.amount' | t }} (৳)</label>
+          <input id="move-amount" name="amount" type="number" inputmode="decimal" min="0.01" step="0.01" [(ngModel)]="move.amount" required />
+        </div>
+        <div class="field">
+          @let moneyIn = (d.kind === 'Receivable') !== move.added;
+          <label for="move-account">{{ (moneyIn ? 'due.intoAccount' : 'due.fromAccount') | t }}</label>
+          <select id="move-account" name="account" class="input" [(ngModel)]="move.accountId" required>
+            @for (a of accounts(); track a.id) {
+              <option [ngValue]="a.id">{{ a.name }} ({{ a.balance | money }})</option>
+            }
+          </select>
+        </div>
+        <div class="field">
+          <label for="move-date">{{ 'field.date' | t }}</label>
+          <input id="move-date" name="date" type="date" [(ngModel)]="move.date" required />
+        </div>
+        <div class="field">
+          <label for="move-note">{{ 'field.note' | t }} <span class="muted">({{ 'field.optional' | t }})</span></label>
+          <input id="move-note" name="note" [(ngModel)]="move.note" maxlength="500" />
+        </div>
+        <p class="muted small">{{ 'due.moveHint' | t }}</p>
+        @if (viewError()) {
+          <div class="alert alert-error" role="alert">{{ viewError() }}</div>
+        }
+        <div class="actions">
+          <button type="button" class="btn btn-ghost" (click)="moving.set(false)" [disabled]="busy()">{{ 'action.cancel' | t }}</button>
+          <button type="submit" class="btn btn-primary" [disabled]="busy()">{{ 'action.save' | t }}</button>
+        </div>
+      </form>
+    }
+
+    @if (!moving() && viewError()) {
+      <div class="alert alert-error" role="alert">{{ viewError() }}</div>
+    }
+
+    <h3 class="due-history-head">{{ 'due.history' | t }}</h3>
+    <div class="list">
+      @for (tx of entries(); track tx.id) {
+        <div class="list-row">
+          <span class="grow">
+            <span class="title block">{{ entryLabel(tx) }}</span>
+            <span class="muted small">{{ tx.date | bdate }} · {{ tx.accountName }}@if (tx.note) { · {{ tx.note }} }</span>
+          </span>
+          <strong [class.income]="entryIn(tx)" [class.expense]="!entryIn(tx)">{{ entryIn(tx) ? '+' : '-' }}{{ tx.amount | money }}</strong>
+          @if (canDeleteEntry(tx)) {
+            <button type="button" class="icon-btn" (click)="editEntry(tx)" [disabled]="busy()"
+                    [attr.aria-label]="'due.editEntry' | t" [title]="'due.editEntry' | t">
+              <app-icon name="edit" [size]="15" />
+            </button>
+            <button type="button" class="icon-btn" (click)="deleteEntry(tx)" [disabled]="busy()"
+                    [attr.aria-label]="'action.delete' | t" [title]="'action.delete' | t">
+              <app-icon name="trash" [size]="15" />
+            </button>
+          }
+        </div>
+      } @empty {
+        @if (entriesLoaded()) {
+          <p class="empty">{{ 'due.noHistory' | t }}</p>
+        }
+      }
+    </div>
+  }
+</app-modal>
+
+<!-- Add / edit a due -->
 <app-modal [open]="editing() !== null" [title]="(editing() === 'new' ? 'due.add' : 'due.edit') | t" (closed)="editing.set(null)">
+  @let hasEntries = editing() !== 'new' && $any(editing())?.entries > 0;
   <form (ngSubmit)="save()">
     <div class="seg" style="margin-bottom: 14px">
-      <button type="button" class="income" [class.on]="form.kind === 'Receivable'" (click)="form.kind = 'Receivable'">
+      <button type="button" class="income" [class.on]="form.kind === 'Receivable'" (click)="form.kind = 'Receivable'" [disabled]="hasEntries">
         {{ 'due.Receivable' | t }}
       </button>
-      <button type="button" class="expense" [class.on]="form.kind === 'Payable'" (click)="form.kind = 'Payable'">
+      <button type="button" class="expense" [class.on]="form.kind === 'Payable'" (click)="form.kind = 'Payable'" [disabled]="hasEntries">
         {{ 'due.Payable' | t }}
       </button>
     </div>
@@ -61,9 +175,27 @@
       <input id="due-person" name="person" [(ngModel)]="form.person" required maxlength="100" />
     </div>
     <div class="field">
-      <label for="due-amount">{{ 'field.amount' | t }} (৳)</label>
+      <label for="due-amount">{{ (hasEntries ? 'due.startAmount' : 'field.amount') | t }} (৳)</label>
       <input id="due-amount" name="amount" type="number" inputmode="decimal" min="0" step="0.01" [(ngModel)]="form.amount" required />
     </div>
+    @if (editing() === 'new') {
+      <div class="field">
+        <label for="due-account">{{ 'due.firstAccount.' + form.kind | t }}</label>
+        <select id="due-account" name="account" class="input" [(ngModel)]="form.accountId">
+          <option [ngValue]="null">{{ 'due.noAccount' | t }}</option>
+          @for (a of accounts(); track a.id) {
+            <option [ngValue]="a.id">{{ a.name }} ({{ a.balance | money }})</option>
+          }
+        </select>
+      </div>
+      @if (form.accountId !== null) {
+        <div class="field">
+          <label for="due-date">{{ 'field.date' | t }}</label>
+          <input id="due-date" name="date" type="date" [(ngModel)]="form.date" required />
+        </div>
+        <p class="muted small">{{ 'due.firstHint' | t }}</p>
+      }
+    }
     <div class="field">
       <label for="due-note">{{ 'field.note' | t }} <span class="muted">({{ 'field.optional' | t }})</span></label>
       <input id="due-note" name="note" [(ngModel)]="form.note" maxlength="500" />

@@ -626,6 +626,9 @@ button {
 .seg button.on.expense {
   color: var(--expense);
 }
+.seg button.on.dueout {
+  color: #0d9488;
+}
 .seg button.on.transfer {
   color: var(--transfer);
 }
@@ -920,6 +923,40 @@ button {
 .due-total.on {
   outline: 2px solid var(--primary);
   outline-offset: -2px;
+}
+/* One due opened: starting amount, added, paid, left */
+.due-figures {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
+  gap: 8px;
+  margin-bottom: 10px;
+  > div {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    padding: 8px 10px;
+    border-radius: 10px;
+    background: var(--surface-2);
+  }
+  strong {
+    font-size: 15px;
+  }
+}
+.due-actions {
+  flex-wrap: wrap;
+}
+.due-move {
+  margin-top: 6px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+  h3 {
+    margin: 0 0 10px;
+    font-size: 15px;
+  }
+}
+.due-history-head {
+  margin: 18px 0 4px;
+  font-size: 14px;
 }
 
 .pending-badge {

@@ -2,7 +2,8 @@
    MoneyFlow — full database for SQL Server / Azure SQL Database
    ---------------------------------------------------------------------
    Same model as the live Supabase (PostgreSQL) database:
-   supabase/schema.sql + 002_dues.sql + 003_projects.sql + 004_families.sql.
+   supabase/schema.sql + 002_dues.sql + 003_projects.sql + 004_families.sql
+   + 005_due_payments.sql.
    KEEP THIS FILE IN STEP with every change to the Supabase scripts.
 
    How to publish
@@ -30,7 +31,8 @@
    Errors raised for the app (same codes as the Supabase version, map to
    err.<code> in the frontend translations):
      LAST_ADMIN, CATEGORY_REQUIRED, INVALID_INVITE, INVALID_REFERENCE,
-     FORBIDDEN, PROJECT_IN_USE (FK 547 on deleting a project with entries).
+     FORBIDDEN, PROJECT_IN_USE (FK 547 on deleting a project with entries),
+     DUE_IN_USE (also FK 547 on deleting a due with entries), DUE_OVERPAID.
    ===================================================================== */
 
 SET NOCOUNT ON;
@@ -138,7 +140,9 @@ CREATE TABLE dbo.transactions (
   id             bigint IDENTITY(1, 1) NOT NULL CONSTRAINT pk_transactions PRIMARY KEY,
   family_id      bigint NOT NULL CONSTRAINT df_transactions_family DEFAULT (CONVERT(bigint, SESSION_CONTEXT(N'family_id')))
                  CONSTRAINT fk_transactions_family REFERENCES dbo.families (id),
-  type           varchar(10) NOT NULL CONSTRAINT ck_transactions_type CHECK (type IN ('Income', 'Expense', 'Transfer')),
+  -- DueIn / DueOut: money in / out of an account on a receivable or payable (dbo.dues),
+  -- counted in account balances but not as income or expense.
+  type           varchar(10) NOT NULL CONSTRAINT ck_transactions_type CHECK (type IN ('Income', 'Expense', 'Transfer', 'DueIn', 'DueOut')),
   amount         decimal(18, 2) NOT NULL CONSTRAINT ck_transactions_amount CHECK (amount > 0),
   date           date NOT NULL,
   account_id     bigint NOT NULL CONSTRAINT fk_transactions_account REFERENCES dbo.accounts (id),
@@ -148,14 +152,18 @@ CREATE TABLE dbo.transactions (
   project_id     bigint NULL CONSTRAINT fk_transactions_project REFERENCES dbo.projects (id),
   quantity       decimal(18, 3) NULL CONSTRAINT ck_transactions_quantity CHECK (quantity IS NULL OR quantity > 0),
   unit           nvarchar(20) NULL,
+  due_id         bigint NULL,  -- FK added after dbo.dues below
   note           nvarchar(500) NULL,
   created_by     uniqueidentifier NOT NULL CONSTRAINT df_transactions_created_by DEFAULT (CONVERT(uniqueidentifier, SESSION_CONTEXT(N'user_id')))
                  CONSTRAINT fk_transactions_created_by REFERENCES dbo.profiles (id),
   created_at     datetimeoffset(3) NOT NULL CONSTRAINT df_transactions_created DEFAULT (SYSDATETIMEOFFSET()),
   updated_at     datetimeoffset(3) NULL,
   CONSTRAINT ck_transactions_shape CHECK (
-       (type = 'Transfer' AND to_account_id IS NOT NULL AND to_account_id <> account_id AND category_id IS NULL)
-    OR (type <> 'Transfer' AND category_id IS NOT NULL AND to_account_id IS NULL)),
+       (type = 'Transfer' AND to_account_id IS NOT NULL AND to_account_id <> account_id
+        AND category_id IS NULL AND due_id IS NULL)
+    OR (type IN ('Income', 'Expense') AND category_id IS NOT NULL AND to_account_id IS NULL AND due_id IS NULL)
+    OR (type IN ('DueIn', 'DueOut') AND due_id IS NOT NULL AND category_id IS NULL
+        AND to_account_id IS NULL AND project_id IS NULL)),
   CONSTRAINT ck_transactions_project_shape CHECK (type <> 'Transfer' OR project_id IS NULL)
 );
 CREATE INDEX transactions_family_idx     ON dbo.transactions (family_id, date DESC, id DESC);
@@ -182,6 +190,9 @@ CREATE TABLE dbo.dues (
   updated_at  datetimeoffset(3) NULL
 );
 CREATE INDEX dues_family_idx ON dbo.dues (family_id, kind, is_settled);
+
+ALTER TABLE dbo.transactions ADD CONSTRAINT fk_transactions_due FOREIGN KEY (due_id) REFERENCES dbo.dues (id);
+CREATE INDEX transactions_due_idx ON dbo.transactions (due_id);
 GO
 
 /* ---------------------------------------------------------------------
@@ -319,6 +330,7 @@ BEGIN
 END;
 GO
 
+-- A due's kind is fixed once it has entries, and what is left can never go below zero.
 CREATE OR ALTER TRIGGER dbo.dues_guard ON dbo.dues AFTER INSERT, UPDATE
 AS
 BEGIN
@@ -326,13 +338,19 @@ BEGIN
   IF EXISTS (SELECT 1 FROM inserted i JOIN deleted d ON d.id = i.id
              WHERE i.family_id <> d.family_id OR i.created_by <> d.created_by OR i.created_at <> d.created_at)
     THROW 50000, 'FORBIDDEN', 1;
+  IF EXISTS (SELECT 1 FROM inserted i JOIN deleted d ON d.id = i.id
+             WHERE i.kind <> d.kind AND EXISTS (SELECT 1 FROM dbo.transactions t WHERE t.due_id = i.id))
+    THROW 50000, 'DUE_IN_USE', 1;
+  IF EXISTS (SELECT 1 FROM dbo.due_balances b JOIN inserted i ON i.id = b.id WHERE b.outstanding < 0)
+    THROW 50000, 'DUE_OVERPAID', 1;
   IF EXISTS (SELECT 1 FROM deleted)
     UPDATE x SET updated_at = SYSDATETIMEOFFSET() FROM dbo.dues x JOIN inserted i ON i.id = x.id;
 END;
 GO
 
 -- Entries: category must match the type, and every reference must be in the same family.
-CREATE OR ALTER TRIGGER dbo.transactions_guard ON dbo.transactions AFTER INSERT, UPDATE
+-- Also: what is left on a due (dbo.due_balances) can never go below zero.
+CREATE OR ALTER TRIGGER dbo.transactions_guard ON dbo.transactions AFTER INSERT, UPDATE, DELETE
 AS
 BEGIN
   SET NOCOUNT ON;
@@ -340,8 +358,13 @@ BEGIN
              WHERE i.family_id <> d.family_id OR i.created_by <> d.created_by OR i.created_at <> d.created_at)
     THROW 50000, 'FORBIDDEN', 1;
 
+  IF EXISTS (SELECT 1 FROM dbo.due_balances b
+             WHERE b.outstanding < 0
+               AND b.id IN (SELECT due_id FROM inserted UNION SELECT due_id FROM deleted))
+    THROW 50000, 'DUE_OVERPAID', 1;
+
   IF EXISTS (SELECT 1 FROM inserted i
-             WHERE i.type <> 'Transfer'
+             WHERE i.type IN ('Income', 'Expense')
                AND NOT EXISTS (SELECT 1 FROM dbo.categories c WHERE c.id = i.category_id AND c.type = i.type))
     THROW 50000, 'CATEGORY_REQUIRED', 1;
 
@@ -354,7 +377,9 @@ BEGIN
                 OR (i.project_id IS NOT NULL AND NOT EXISTS (
                       SELECT 1 FROM dbo.projects p WHERE p.id = i.project_id AND p.family_id = i.family_id))
                 OR (i.member_id IS NOT NULL AND NOT EXISTS (
-                      SELECT 1 FROM dbo.profiles m WHERE m.id = i.member_id AND m.family_id = i.family_id)))
+                      SELECT 1 FROM dbo.profiles m WHERE m.id = i.member_id AND m.family_id = i.family_id))
+                OR (i.due_id IS NOT NULL AND NOT EXISTS (
+                      SELECT 1 FROM dbo.dues x WHERE x.id = i.due_id AND x.family_id = i.family_id)))
     THROW 50000, 'INVALID_REFERENCE', 1;
 
   IF EXISTS (SELECT 1 FROM deleted)
@@ -428,7 +453,7 @@ CREATE OR ALTER VIEW dbo.account_balances AS
 SELECT
   a.id, a.family_id, a.name, a.type, a.opening_balance, a.note, a.is_active, a.created_at,
   a.opening_balance
-    + ISNULL((SELECT SUM(CASE WHEN t.type = 'Income' THEN t.amount ELSE -t.amount END)
+    + ISNULL((SELECT SUM(CASE WHEN t.type IN ('Income', 'DueIn') THEN t.amount ELSE -t.amount END)
               FROM dbo.transactions t WHERE t.account_id = a.id), 0)
     + ISNULL((SELECT SUM(t.amount)
               FROM dbo.transactions t WHERE t.type = 'Transfer' AND t.to_account_id = a.id), 0)
@@ -448,14 +473,37 @@ SELECT
   t.created_by, cb.name AS created_by_name,
   t.created_at,
   t.project_id, p.name AS project_name,
-  t.quantity, t.unit
+  t.quantity, t.unit,
+  t.due_id, du.person AS due_person, du.kind AS due_kind
 FROM dbo.transactions t
 JOIN dbo.accounts a ON a.id = t.account_id
 LEFT JOIN dbo.accounts ta ON ta.id = t.to_account_id
 LEFT JOIN dbo.categories c ON c.id = t.category_id
 LEFT JOIN dbo.profiles m ON m.id = t.member_id
 LEFT JOIN dbo.profiles cb ON cb.id = t.created_by
-LEFT JOIN dbo.projects p ON p.id = t.project_id;
+LEFT JOIN dbo.projects p ON p.id = t.project_id
+LEFT JOIN dbo.dues du ON du.id = t.due_id;
+GO
+
+-- One row per due: starting amount, what was added and paid since, what is left.
+-- Receivable: DueOut (lent more) adds, DueIn (collected) pays. Payable: the other way round.
+CREATE OR ALTER VIEW dbo.due_balances AS
+SELECT
+  x.id, x.kind, x.person, x.amount, x.note, x.is_settled, x.created_by, x.created_at,
+  x.added, x.paid, x.amount + x.added - x.paid AS outstanding, x.entries, x.last_date
+FROM (
+  SELECT
+    d.id, d.kind, d.person, d.amount, d.note, d.is_settled, d.created_by, d.created_at,
+    ISNULL(SUM(CASE WHEN (d.kind = 'Receivable' AND t.type = 'DueOut') OR (d.kind = 'Payable' AND t.type = 'DueIn')
+                    THEN t.amount END), 0) AS added,
+    ISNULL(SUM(CASE WHEN (d.kind = 'Receivable' AND t.type = 'DueIn') OR (d.kind = 'Payable' AND t.type = 'DueOut')
+                    THEN t.amount END), 0) AS paid,
+    COUNT(t.id) AS entries,
+    MAX(t.date) AS last_date
+  FROM dbo.dues d
+  LEFT JOIN dbo.transactions t ON t.due_id = d.id
+  GROUP BY d.id, d.kind, d.person, d.amount, d.note, d.is_settled, d.created_by, d.created_at
+) x;
 GO
 
 CREATE OR ALTER VIEW dbo.project_totals AS
@@ -491,7 +539,8 @@ RETURNS TABLE AS RETURN
          OR d.note LIKE N'%' + @search + N'%'
          OR d.category_name_en LIKE N'%' + @search + N'%'
          OR d.category_name_bn LIKE N'%' + @search + N'%'
-         OR d.project_name LIKE N'%' + @search + N'%');
+         OR d.project_name LIKE N'%' + @search + N'%'
+         OR d.due_person LIKE N'%' + @search + N'%');
 GO
 
 CREATE OR ALTER PROCEDURE dbo.list_transactions
@@ -520,18 +569,21 @@ CREATE OR ALTER FUNCTION dbo.transaction_summary(
 RETURNS TABLE AS RETURN
   SELECT COUNT_BIG(*) AS total,
          ISNULL(SUM(CASE WHEN type = 'Income' THEN amount END), 0) AS income,
-         ISNULL(SUM(CASE WHEN type = 'Expense' THEN amount END), 0) AS expense
+         ISNULL(SUM(CASE WHEN type = 'Expense' THEN amount END), 0) AS expense,
+         ISNULL(SUM(CASE WHEN type = 'DueIn' THEN amount END), 0) AS due_in,
+         ISNULL(SUM(CASE WHEN type = 'DueOut' THEN amount END), 0) AS due_out
   FROM dbo.filtered_transactions(@from, @to, @type, @account, @member, @search, @project);
 GO
 
--- balance = active accounts now; actual = balance + open receivable − open payable.
+-- balance = active accounts now; actual = balance + open receivable − open payable
+-- (open = what is left on dues not marked settled).
 CREATE OR ALTER FUNCTION dbo.balance_summary()
 RETURNS TABLE AS RETURN
   SELECT s.balance, s.receivable, s.payable, s.balance + s.receivable - s.payable AS actual
   FROM (SELECT
           ISNULL((SELECT SUM(balance) FROM dbo.account_balances WHERE is_active = 1), 0) AS balance,
-          ISNULL((SELECT SUM(amount) FROM dbo.dues WHERE kind = 'Receivable' AND is_settled = 0), 0) AS receivable,
-          ISNULL((SELECT SUM(amount) FROM dbo.dues WHERE kind = 'Payable' AND is_settled = 0), 0) AS payable) s;
+          ISNULL((SELECT SUM(outstanding) FROM dbo.due_balances WHERE kind = 'Receivable' AND is_settled = 0), 0) AS receivable,
+          ISNULL((SELECT SUM(outstanding) FROM dbo.due_balances WHERE kind = 'Payable' AND is_settled = 0), 0) AS payable) s;
 GO
 
 -- Same JSON shape as the Supabase dashboard() function (camelCase; "recent" in snake_case).
@@ -722,6 +774,7 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON dbo.projects TO moneyflow_app;
 GRANT SELECT ON dbo.account_balances TO moneyflow_app;
 GRANT SELECT ON dbo.transaction_details TO moneyflow_app;
 GRANT SELECT ON dbo.project_totals TO moneyflow_app;
+GRANT SELECT ON dbo.due_balances TO moneyflow_app;
 GRANT SELECT ON dbo.filtered_transactions TO moneyflow_app;
 GRANT SELECT ON dbo.transaction_summary TO moneyflow_app;
 GRANT SELECT ON dbo.balance_summary TO moneyflow_app;

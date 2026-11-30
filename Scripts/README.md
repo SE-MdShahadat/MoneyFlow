@@ -5,7 +5,7 @@
 A single script that creates the complete MoneyFlow database on **SQL Server 2016 SP1+ or Azure SQL Database**:
 tables, constraints, indexes, views, functions, procedures, triggers, Row-Level Security (family isolation) and the
 `moneyflow_app` role. It mirrors the live Supabase database
-(`supabase/schema.sql` + `002_dues.sql` + `003_projects.sql` + `004_families.sql`).
+(`supabase/schema.sql` + `002_dues.sql` + `003_projects.sql` + `004_families.sql` + `005_due_payments.sql`).
 
 **It is kept up to date:** every change to the Supabase database is made here too, in the same commit.
 
@@ -41,9 +41,9 @@ small API (for example ASP.NET Core on Azure App Service) has to sit in between:
   on Row-Level Security limits every query to that person's family and rights, exactly like the Supabase policies.
 - **Same queries as now:** `dbo.list_transactions`, `dbo.transaction_summary(...)`, `dbo.filtered_transactions(...)`,
   `dbo.balance_summary()`, `dbo.dashboard` (returns the same JSON), and the views `account_balances`,
-  `transaction_details`, `project_totals`.
+  `transaction_details`, `project_totals`, `due_balances`.
 - Errors come back with the same codes (`LAST_ADMIN`, `CATEGORY_REQUIRED`, `INVALID_INVITE`, `INVALID_REFERENCE`,
-  `FORBIDDEN`), so the existing translations still apply. One difference: a write blocked by Row-Level Security raises
+  `FORBIDDEN`, `DUE_OVERPAID`, `DUE_IN_USE`), so the existing translations still apply. One difference: a write blocked by Row-Level Security raises
   an error here, where Supabase silently changed 0 rows.
 
 ### Moving the data later
@@ -55,7 +55,7 @@ new password on first sign-in.
 
 ## `tests/MoneyFlow_SqlServer_Test.sql`
 
-Checks family isolation and member/admin rights (34 checks; each line should start with `PASS`). Run it on a **fresh
+Checks family isolation and member/admin rights (47 checks; each line should start with `PASS`). Run it on a **fresh
 test database** right after the main script, never on the real one, because it creates test families:
 
 ```

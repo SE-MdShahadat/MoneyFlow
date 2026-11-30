@@ -35,7 +35,7 @@ export class TransactionsPage {
   protected readonly projectName = signal('');
   protected readonly types: (TransactionType | '')[] = ['', 'Expense', 'Income', 'Transfer'];
   protected readonly typeIcon: Record<TransactionType | '', string> = {
-    '': 'list', Expense: 'out', Income: 'in', Transfer: 'swap',
+    '': 'list', Expense: 'out', Income: 'in', Transfer: 'swap', DueIn: 'in', DueOut: 'out',
   };
 
   // Data

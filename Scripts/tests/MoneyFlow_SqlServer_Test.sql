@@ -206,6 +206,90 @@ BEGIN CATCH
 END CATCH;
 REVERT;
 
+/* ---------- Dues: money in / out through an account (DueIn / DueOut) ---------- */
+DECLARE @due bigint, @due_b bigint, @pay bigint, @bal decimal(18, 2), @left decimal(18, 2), @inc decimal(18, 2);
+EXECUTE AS USER = N'iso_api';
+EXEC dbo.begin_request @user_id = @a, @read_only = 0;
+SELECT @bal = balance FROM dbo.account_balances WHERE id = @acc_a;
+-- A lends 300 from cash (receivable starts at 0, DueOut adds 300), then gets 100 back.
+INSERT INTO dbo.dues (kind, person, amount) VALUES ('Receivable', N'Neighbour', 0);
+SET @due = SCOPE_IDENTITY();
+INSERT INTO dbo.transactions (type, amount, date, account_id, due_id) VALUES ('DueOut', 300, CONVERT(date, SYSDATETIME()), @acc_a, @due);
+INSERT INTO dbo.transactions (type, amount, date, account_id, due_id) VALUES ('DueIn', 100, CONVERT(date, SYSDATETIME()), @acc_a, @due);
+SET @pay = SCOPE_IDENTITY();
+SELECT @left = outstanding FROM dbo.due_balances WHERE id = @due;
+INSERT @r VALUES (CASE WHEN @left = 200 THEN 'PASS' ELSE 'FAIL' END + ' receivable: lent 300, got 100 back, 200 left (' + CONVERT(varchar, @left) + ')');
+SELECT @ok = CASE WHEN balance = @bal - 200 THEN 1 ELSE 0 END FROM dbo.account_balances WHERE id = @acc_a;
+INSERT @r VALUES (CASE WHEN @ok = 1 THEN 'PASS' ELSE 'FAIL' END + ' account balance moves with due money (−300 +100)');
+SELECT @inc = income + expense FROM dbo.transaction_summary(CONVERT(date, SYSDATETIME()), CONVERT(date, SYSDATETIME()), DEFAULT, DEFAULT, DEFAULT, DEFAULT, DEFAULT);
+SELECT @ok = CASE WHEN due_in = 100 AND due_out = 300 THEN 1 ELSE 0 END
+FROM dbo.transaction_summary(CONVERT(date, SYSDATETIME()), CONVERT(date, SYSDATETIME()), DEFAULT, DEFAULT, DEFAULT, DEFAULT, DEFAULT);
+INSERT @r VALUES (CASE WHEN @ok = 1 AND @inc = 55 THEN 'PASS' ELSE 'FAIL' END + ' due money is not counted as income or expense');
+SELECT @left = receivable FROM dbo.balance_summary();
+INSERT @r VALUES (CASE WHEN @left = 200 THEN 'PASS' ELSE 'FAIL' END + ' open receivable = what is left');
+BEGIN TRY
+  INSERT INTO dbo.transactions (type, amount, date, account_id, due_id) VALUES ('DueIn', 250, CONVERT(date, SYSDATETIME()), @acc_a, @due);
+  INSERT @r VALUES ('FAIL more than what is left could be collected');
+END TRY
+BEGIN CATCH
+  INSERT @r VALUES (CASE WHEN ERROR_MESSAGE() = 'DUE_OVERPAID' THEN 'PASS' ELSE 'FAIL (' + ERROR_MESSAGE() + ')' END + ' cannot collect more than what is left');
+END CATCH;
+BEGIN TRY
+  UPDATE dbo.dues SET kind = 'Payable' WHERE id = @due;
+  INSERT @r VALUES ('FAIL a due with entries could change kind');
+END TRY
+BEGIN CATCH
+  INSERT @r VALUES (CASE WHEN ERROR_MESSAGE() = 'DUE_IN_USE' THEN 'PASS' ELSE 'FAIL (' + ERROR_MESSAGE() + ')' END + ' a due with entries keeps its kind');
+END CATCH;
+BEGIN TRY
+  INSERT INTO dbo.transactions (type, amount, date, account_id, category_id, due_id) VALUES ('DueIn', 5, CONVERT(date, SYSDATETIME()), @acc_a, @cat, @due);
+  INSERT @r VALUES ('FAIL a due entry could carry a category');
+END TRY
+BEGIN CATCH
+  INSERT @r VALUES ('PASS a due entry has no category');
+END CATCH;
+BEGIN TRY
+  DELETE FROM dbo.dues WHERE id = @due;
+  INSERT @r VALUES ('FAIL a due with entries could be deleted');
+END TRY
+BEGIN CATCH
+  INSERT @r VALUES (CASE WHEN ERROR_NUMBER() = 547 THEN 'PASS' ELSE 'FAIL (' + ERROR_MESSAGE() + ')' END + ' a due with entries cannot be deleted');
+END CATCH;
+-- Payable: owed 500 before, paid 500 from cash → nothing left.
+INSERT INTO dbo.dues (kind, person, amount) VALUES ('Payable', N'Shop', 500);
+SET @due_b = SCOPE_IDENTITY();
+INSERT INTO dbo.transactions (type, amount, date, account_id, due_id) VALUES ('DueOut', 500, CONVERT(date, SYSDATETIME()), @acc_a, @due_b);
+SELECT @left = outstanding FROM dbo.due_balances WHERE id = @due_b;
+INSERT @r VALUES (CASE WHEN @left = 0 THEN 'PASS' ELSE 'FAIL' END + ' payable paid in full leaves 0');
+REVERT;
+
+EXECUTE AS USER = N'iso_api';
+EXEC dbo.begin_request @user_id = @b, @read_only = 0;
+BEGIN TRY
+  INSERT INTO dbo.transactions (type, amount, date, account_id, due_id) VALUES ('DueIn', 1, CONVERT(date, SYSDATETIME()), @acc_b, @due);
+  INSERT @r VALUES ('FAIL B could book money against A''s due');
+END TRY
+BEGIN CATCH
+  INSERT @r VALUES (CASE WHEN ERROR_MESSAGE() = 'INVALID_REFERENCE' THEN 'PASS' ELSE 'FAIL (' + ERROR_MESSAGE() + ')' END + ' B cannot point an entry at A''s due');
+END CATCH;
+SELECT @n = COUNT(*) FROM dbo.due_balances;
+INSERT @r VALUES (CASE WHEN @n = 0 THEN 'PASS' ELSE 'FAIL' END + ' B cannot see A''s dues');
+REVERT;
+
+EXECUTE AS USER = N'iso_api';
+EXEC dbo.begin_request @user_id = @a, @read_only = 0;
+BEGIN TRY
+  -- Removing the 300 lent would leave −100 (the 100 collected stays).
+  DELETE FROM dbo.transactions WHERE due_id = @due AND type = 'DueOut';
+  INSERT @r VALUES ('FAIL deleting the loan left a negative amount');
+END TRY
+BEGIN CATCH
+  INSERT @r VALUES (CASE WHEN ERROR_MESSAGE() = 'DUE_OVERPAID' THEN 'PASS' ELSE 'FAIL (' + ERROR_MESSAGE() + ')' END + ' what is left never goes below zero');
+END CATCH;
+DELETE FROM dbo.transactions WHERE due_id = @due;
+INSERT @r VALUES (CASE WHEN @@ROWCOUNT = 2 THEN 'PASS' ELSE 'FAIL' END + ' all entries of a due can be deleted together');
+REVERT;
+
 SELECT line AS result FROM @r ORDER BY n;
 GO
 

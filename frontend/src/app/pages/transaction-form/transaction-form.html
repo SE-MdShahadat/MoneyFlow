@@ -54,9 +54,9 @@
             <div class="batch-row-head">
               <span class="row-no">{{ i + 1 | num }}</span>
               <div class="seg seg-sm">
-                @for (t of types; track t) {
+                @for (t of types(); track t) {
                   <button type="button" [class]="t.toLowerCase()" [class.on]="r.type === t" (click)="setRowType(r, t)">
-                    {{ 'type.' + t | t }}
+                    {{ typeLabel(t) }}
                   </button>
                 }
               </div>
@@ -76,6 +76,13 @@
                   <option [ngValue]="null">→ {{ 'field.toAccount' | t }}</option>
                   @for (a of accounts(); track a.id) {
                     <option [ngValue]="a.id" [disabled]="a.id === r.accountId">→ {{ a.name }}</option>
+                  }
+                </select>
+              } @else if (r.type === DUE) {
+                <select [name]="'due-' + r.key" [(ngModel)]="r.dueId" [attr.aria-label]="'field.due' | t">
+                  <option [ngValue]="null">— {{ 'tx.duePick' | t }} —</option>
+                  @for (d of dues() ?? []; track d.id) {
+                    <option [ngValue]="d.id">{{ dueOption(d) }}</option>
                   }
                 </select>
               } @else {
@@ -105,7 +112,10 @@
               <input class="b-note" type="text" maxlength="500" [placeholder]="'field.note' | t"
                      [attr.aria-label]="'field.note' | t" [name]="'note-' + r.key" [(ngModel)]="r.note" />
             </div>
-            @if (batchProjectId && r.type !== 'Transfer') {
+            @if (r.type === DUE) {
+              <p class="muted small">{{ (dues()?.length ? 'tx.dueHint' : 'tx.noDues') | t }}</p>
+            }
+            @if (batchProjectId && r.type !== 'Transfer' && r.type !== DUE) {
               <div class="batch-qty">
                 <input type="number" inputmode="decimal" min="0" step="any" [placeholder]="'field.quantity' | t"
                        [attr.aria-label]="'field.quantity' | t" [name]="'qty-' + r.key" [(ngModel)]="r.quantity" />
@@ -144,9 +154,9 @@
 
       <fieldset [disabled]="!canModify() || busy()">
         <div class="seg type-seg">
-          @for (t of types; track t) {
+          @for (t of id() ? types().slice(0, 3) : types(); track t) {
             <button type="button" [class]="t.toLowerCase()" [class.on]="type() === t" (click)="setType(t)">
-              {{ 'type.' + t | t }}
+              {{ typeLabel(t) }}
             </button>
           }
         </div>
@@ -158,7 +168,18 @@
                  [(ngModel)]="form.amount" />
         </div>
 
-        @if (type() !== 'Transfer') {
+        @if (type() === DUE) {
+          <div class="field">
+            <label for="due">{{ 'field.due' | t }}</label>
+            <select id="due" name="dueId" [(ngModel)]="dueId" required>
+              <option [ngValue]="null" disabled>{{ 'field.select' | t }}</option>
+              @for (d of dues() ?? []; track d.id) {
+                <option [ngValue]="d.id">{{ dueOption(d) }}</option>
+              }
+            </select>
+            <p class="muted small">{{ (dues()?.length ? 'tx.dueHint' : 'tx.noDues') | t }}</p>
+          </div>
+        } @else if (type() !== 'Transfer') {
           <div class="field">
             <span class="field-label">{{ 'field.category' | t }}</span>
             <div class="chip-grid">
@@ -220,7 +241,7 @@
           </div>
         </div>
 
-        @if (type() !== 'Transfer' && projects().length) {
+        @if (type() !== 'Transfer' && type() !== DUE && projects().length) {
           <div class="field">
             <label for="project">{{ 'field.project' | t }} <span class="muted">({{ 'field.optional' | t }})</span></label>
             <select id="project" name="projectId" [(ngModel)]="form.projectId">
@@ -248,7 +269,7 @@
         }
 
         <!-- Same entry on many days (new entries only), e.g. daily office transport for 1–10 Nov -->
-        @if (!id()) {
+        @if (!id() && type() !== DUE) {
           <div class="multi-day" [class.on]="multiDay()">
             <label class="check">
               <input type="checkbox" name="multiDay" [ngModel]="multiDay()" (ngModelChange)="setMultiDay($event)" />

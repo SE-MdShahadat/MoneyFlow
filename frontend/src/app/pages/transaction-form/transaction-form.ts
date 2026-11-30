@@ -7,7 +7,7 @@ import { ApiService } from '../../core/api.service';
 import { AuthService } from '../../core/auth.service';
 import { storageGet, storageSet, toIso, todayIso } from '../../core/config';
 import { I18N_PIPES, I18nService } from '../../core/i18n/i18n.service';
-import { Account, Category, Project, Transaction, TransactionSave, TransactionType, User } from '../../core/models';
+import { Account, Category, Due, Project, Transaction, TransactionSave, TransactionType, User } from '../../core/models';
 import { Icon, firstName } from '../../shared/ui';
 
 const LAST_ACCOUNT_KEY = 'mf.lastAccount';
@@ -26,7 +26,15 @@ interface BatchRow {
   note: string;
   quantity: number | null;
   unit: string;
+  /** "Receivable / payable" rows: the due collected or repaid. */
+  dueId: number | null;
 }
+
+/**
+ * The form's "Receivable / payable" choice is stored as 'DueOut' while editing; on save it becomes
+ * DueOut for a payable (money paid out) or DueIn for a receivable (money collected).
+ */
+const DUE: TransactionType = 'DueOut';
 
 /** Suggestions for the unit box (any text is allowed). */
 export const UNIT_SUGGESTIONS = ['পিস', 'ব্যাগ', 'ঘনফুট', 'কেজি', 'টন', 'ফুট', 'ট্রাক', 'দিন', 'pcs', 'bag', 'cft', 'kg', 'ton'];
@@ -46,7 +54,12 @@ export class TransactionFormPage implements OnInit {
   protected readonly i18n = inject(I18nService);
   protected readonly firstName = firstName;
 
-  protected readonly types: TransactionType[] = ['Expense', 'Income', 'Transfer'];
+  /** Open receivables / payables; null when they cannot be read (005_due_payments.sql not run yet). */
+  protected readonly dues = signal<Due[] | null>(null);
+  protected readonly DUE = DUE;
+  protected readonly types = computed<TransactionType[]>(() =>
+    this.dues() === null ? ['Expense', 'Income', 'Transfer'] : ['Expense', 'Income', 'Transfer', DUE],
+  );
 
   protected readonly id = signal<number | null>(null);
   protected readonly existing = signal<Transaction | null>(null);
@@ -133,7 +146,7 @@ export class TransactionFormPage implements OnInit {
     this.id.set(id);
 
     const typeParam = this.route.snapshot.queryParamMap.get('type') as TransactionType | null;
-    if (typeParam && this.types.includes(typeParam)) {
+    if (typeParam && ['Expense', 'Income', 'Transfer'].includes(typeParam)) {
       this.type.set(typeParam);
       this.mode.set('single');
     }
@@ -143,8 +156,15 @@ export class TransactionFormPage implements OnInit {
     const tx$: Observable<Transaction | null> = id ? this.api.transaction(id) : of(null);
     // Projects are optional: if they cannot be read (e.g. 003_projects.sql not run yet), the form still works.
     const projects$ = this.api.projects().pipe(catchError(() => of(null)));
-    forkJoin([this.api.accounts(), this.api.categories(), this.api.users(), projects$, tx$]).subscribe({
-      next: ([accounts, categories, users, projects, tx]) => {
+    const dues$ = id ? of(null) : this.api.openDues().pipe(catchError(() => of(null)));
+    forkJoin([this.api.accounts(), this.api.categories(), this.api.users(), projects$, tx$, dues$]).subscribe({
+      next: ([accounts, categories, users, projects, tx, dues]) => {
+        // Money on a receivable/payable is edited on the dues page.
+        if (tx?.dueId) {
+          this.router.navigate(['/dues'], { queryParams: { due: tx.dueId }, replaceUrl: true });
+          return;
+        }
+        this.dues.set(dues);
         this.allAccounts.set(accounts);
         this.allCategories.set(categories);
         this.members.set(users);
@@ -206,6 +226,7 @@ export class TransactionFormPage implements OnInit {
       note: '',
       quantity: null,
       unit: copyFrom?.unit ?? '',
+      dueId: null,
     };
   }
 
@@ -224,6 +245,34 @@ export class TransactionFormPage implements OnInit {
     row.type = type;
     row.categoryId = null;
     row.toAccountId = null;
+    row.dueId = null;
+  }
+
+  protected typeLabel(t: TransactionType): string {
+    return this.i18n.t(t === DUE ? 'type.Due' : `type.${t}`);
+  }
+
+  /** "Payable paid: Jabid vai Loan (৳74,661 left)". */
+  protected dueOption(d: Due): string {
+    const what = this.i18n.t(`duetx.${d.kind}.${d.kind === 'Payable' ? 'DueOut' : 'DueIn'}`);
+    return `${what}: ${d.person} (${this.i18n.t('due.left')} ${this.i18n.money(d.outstanding)})`;
+  }
+
+  /** The real type to save: money out for a payable, in for a receivable. */
+  private saveType(type: TransactionType, dueId: number | null): TransactionType {
+    if (type !== DUE) return type;
+    return this.dues()?.find((d) => d.id === dueId)?.kind === 'Receivable' ? 'DueIn' : 'DueOut';
+  }
+
+  /** More than what is left on a due (counting every row that uses it), or null. */
+  private overpaid(items: { type: TransactionType; dueId: number | null; amount: number }[]): string | null {
+    const used = new Map<number, number>();
+    for (const it of items) if (it.type === DUE && it.dueId) used.set(it.dueId, (used.get(it.dueId) ?? 0) + it.amount);
+    for (const [id, amount] of used) {
+      const d = this.dues()?.find((x) => x.id === id);
+      if (d && amount > d.outstanding + 0.001) return this.i18n.t('err.DUE_OVERPAID');
+    }
+    return null;
   }
 
   protected categoriesFor(type: TransactionType): Category[] {
@@ -254,22 +303,28 @@ export class TransactionFormPage implements OnInit {
         ? 'err.ACCOUNT_REQUIRED'
         : r.type === 'Transfer'
           ? !r.toAccountId || r.toAccountId === r.accountId ? 'err.TO_ACCOUNT_INVALID' : null
-          : !r.categoryId ? 'err.CATEGORY_REQUIRED' : null;
+          : r.type === DUE
+            ? !r.dueId ? 'err.DUE_REQUIRED' : null
+            : !r.categoryId ? 'err.CATEGORY_REQUIRED' : null;
       if (problem) return this.error.set(`${this.i18n.t('tx.rowError', { n: i + 1 })}: ${this.i18n.t(problem)}`);
     }
 
+    const over = this.overpaid(this.filledRows().map((r) => ({ type: r.type, dueId: r.dueId, amount: Number(r.amount) })));
+    if (over) return this.error.set(over);
+
     const bodies: TransactionSave[] = this.filledRows().map((r) => ({
-      type: r.type,
+      type: this.saveType(r.type, r.dueId),
       amount: Number(r.amount),
       date: this.batchDate,
       accountId: r.accountId!,
       toAccountId: r.type === 'Transfer' ? r.toAccountId : null,
-      categoryId: r.type === 'Transfer' ? null : r.categoryId,
+      categoryId: r.type === 'Transfer' || r.type === DUE ? null : r.categoryId,
       memberId: r.memberId,
       note: r.note.trim() || null,
       projectId: !this.projectsReady ? undefined : r.type === 'Transfer' ? null : this.batchProjectId,
       quantity: r.quantity,
       unit: r.unit.trim() || null,
+      dueId: r.type === DUE ? r.dueId : null,
     }));
 
     this.busy.set(true);
@@ -362,8 +417,13 @@ export class TransactionFormPage implements OnInit {
     if (t === this.type()) return;
     this.type.set(t);
     this.categoryId.set(null);
+    this.dueId = null;
+    if (t === DUE) this.multiDay.set(false);
     this.error.set('');
   }
+
+  /** Single form: the due collected / repaid. */
+  protected dueId: number | null = null;
 
   protected save(): void {
     if (this.busy() || !this.canModify()) return;
@@ -375,20 +435,27 @@ export class TransactionFormPage implements OnInit {
     if (!f.accountId) return this.error.set(this.i18n.t('err.ACCOUNT_REQUIRED'));
     if (type === 'Transfer' && (!f.toAccountId || f.toAccountId === f.accountId))
       return this.error.set(this.i18n.t('err.TO_ACCOUNT_INVALID'));
-    if (type !== 'Transfer' && !this.categoryId()) return this.error.set(this.i18n.t('err.CATEGORY_REQUIRED'));
+    if (type === DUE && !this.dueId) return this.error.set(this.i18n.t('err.DUE_REQUIRED'));
+    if (type !== 'Transfer' && type !== DUE && !this.categoryId())
+      return this.error.set(this.i18n.t('err.CATEGORY_REQUIRED'));
+    if (type === DUE) {
+      const over = this.overpaid([{ type, dueId: this.dueId, amount: Number(f.amount) }]);
+      if (over) return this.error.set(over);
+    }
 
     const body: TransactionSave = {
-      type,
+      type: this.saveType(type, this.dueId),
       amount: f.amount ?? 0,
       date: f.date,
       accountId: f.accountId,
       toAccountId: type === 'Transfer' ? f.toAccountId : null,
-      categoryId: type === 'Transfer' ? null : this.categoryId(),
+      categoryId: type === 'Transfer' || type === DUE ? null : this.categoryId(),
       memberId: f.memberId,
       note: f.note.trim() || null,
       projectId: !this.projectsReady ? undefined : type === 'Transfer' ? null : f.projectId,
       quantity: f.quantity,
       unit: f.unit.trim() || null,
+      dueId: type === DUE ? this.dueId : null,
     };
 
     const id = this.id();

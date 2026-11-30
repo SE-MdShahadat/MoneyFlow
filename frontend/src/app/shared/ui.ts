@@ -230,7 +230,7 @@ export function currentPeriod(): Period {
   imports: [RouterLink, MoneyPipe],
   template: `
     @let t = tx();
-    <a class="tx-item" [class.compact]="compact()" [routerLink]="['/transactions', t.id]">
+    <a class="tx-item" [class.compact]="compact()" [routerLink]="link()" [queryParams]="t.dueId ? { due: t.dueId } : null">
       <span class="tx-icon" [style.background]="bg()">{{ icon() }}</span>
       <span class="tx-main">
         <span class="tx-title">{{ title() }}</span>
@@ -240,8 +240,8 @@ export function currentPeriod(): Period {
           }
         </span>
       </span>
-      <span class="tx-amount" [class]="t.type.toLowerCase()">
-        {{ t.type === 'Expense' ? '-' : t.type === 'Income' ? '+' : '' }}{{ t.amount | money }}
+      <span class="tx-amount" [class]="amountClass()">
+        {{ sign() }}{{ t.amount | money }}
       </span>
     </a>
   `,
@@ -255,13 +255,28 @@ export class TxItem {
   /** Leave the project name out (on the project's own page). */
   readonly hideProject = input(false);
 
-  protected readonly icon = computed(() => (this.tx().type === 'Transfer' ? '🔁' : (this.tx().categoryIcon ?? '📦')));
+  /** Money on a receivable/payable (DueIn / DueOut): opens that item on the dues page. */
+  private readonly isDue = computed(() => this.tx().type === 'DueIn' || this.tx().type === 'DueOut');
+  protected readonly link = computed(() => (this.isDue() ? ['/dues'] : ['/transactions', this.tx().id]));
+  protected readonly sign = computed(() => {
+    const type = this.tx().type;
+    return type === 'Expense' || type === 'DueOut' ? '-' : type === 'Income' || type === 'DueIn' ? '+' : '';
+  });
+  protected readonly amountClass = computed(() => {
+    const type = this.tx().type;
+    return type === 'DueIn' ? 'income' : type === 'DueOut' ? 'expense' : type.toLowerCase();
+  });
+
+  protected readonly icon = computed(() =>
+    this.isDue() ? '🤝' : this.tx().type === 'Transfer' ? '🔁' : (this.tx().categoryIcon ?? '📦'),
+  );
   protected readonly bg = computed(() => {
-    const c = this.tx().type === 'Transfer' ? '#2563eb' : (this.tx().categoryColor ?? '#64748b');
+    const c = this.isDue() ? '#0d9488' : this.tx().type === 'Transfer' ? '#2563eb' : (this.tx().categoryColor ?? '#64748b');
     return /^#[0-9a-f]{6}$/i.test(c) ? `${c}22` : 'var(--surface-2)';
   });
   protected readonly title = computed(() => {
     const tx = this.tx();
+    if (this.isDue()) return tx.duePerson ?? this.i18n.t(`type.${tx.type}`);
     if (tx.type === 'Transfer') return this.i18n.t('type.Transfer');
     return this.i18n.catName(tx);
   });
@@ -270,6 +285,7 @@ export class TxItem {
     const tx = this.tx();
     const parts: { text: string; note?: boolean }[] = [];
     if (this.showDate()) parts.push({ text: this.i18n.date(tx.date) });
+    if (this.isDue()) parts.push({ text: dueTxLabel(this.i18n, tx) });
     parts.push({ text: tx.type === 'Transfer' ? `${tx.accountName} → ${tx.toAccountName ?? ''}` : tx.accountName });
     if (tx.projectName && !this.hideProject()) parts.push({ text: `🏗️ ${tx.projectName}` });
     if (tx.quantity) parts.push({ text: `${this.i18n.number(tx.quantity)} ${tx.unit ?? ''}`.trim() });
@@ -277,4 +293,9 @@ export class TxItem {
     if (tx.memberName) parts.push({ text: firstName(tx.memberName) });
     return parts;
   });
+}
+
+/** "Receivable collected", "Lent", "Borrowed", "Payable paid" for a DueIn / DueOut entry. */
+export function dueTxLabel(i18n: I18nService, tx: Pick<Transaction, 'type' | 'dueKind'>): string {
+  return i18n.t(tx.dueKind ? `duetx.${tx.dueKind}.${tx.type}` : `type.${tx.type}`);
 }
